@@ -1440,18 +1440,19 @@ _nvidia_generation() {
   fi
 }
 
-# NVIDIA と同居している内蔵 GPU（ハイブリッド構成のノート PC など）を返す。
-# 戻り値: intel / amdgpu / 空（NVIDIA 以外の表示デバイスが無い）
+# 主に使う GPU と同居している、別メーカーの内蔵 GPU（ハイブリッド構成のノート PC など）を返す。
+# 戻り値: intel / amdgpu / 空（ほかの表示デバイスが無い）
 #
 # 【経緯】NVIDIA を見つけた時点で判定を終えていたため、Intel + NVIDIA のノートでは
 # 内蔵側のドライバ（vulkan-intel / intel-media-driver）が入らなかった。
 # こうした機種で画面を出しているのは内蔵 GPU のほうで、動画のハードウェア
 # デコードも内蔵側が担当するため、抜けると再生が CPU 処理になる。
-# 引数1: lspci の表示デバイス行
+# AMD + Intel の構成でも同じ抜けがあったため、AMD が主のときは Intel を探す。
+# 引数1: lspci の表示デバイス行 / 引数2: 主に使うドライバー（省略時は NVIDIA 系とみなす）
 _detect_igpu() {
   local others
   others=$(grep -vi 'NVIDIA' <<< "$1" || true)
-  if grep -qE 'Advanced Micro Devices|\b(AMD|ATI)\b|Radeon' <<< "$others"; then
+  if [[ "${2:-}" != "amdgpu" ]] && grep -qE 'Advanced Micro Devices|\b(AMD|ATI)\b|Radeon' <<< "$others"; then
     echo "amdgpu"
   elif grep -qiw 'Intel' <<< "$others"; then
     echo "intel"
@@ -1539,6 +1540,7 @@ step_system() {
         ;;
     esac
   elif grep -qE '\b(AMD|ATI)\b|Radeon' <<< "$gpu_lines"; then
+    CONFIG[gpu_igpu]=$(_detect_igpu "$gpu_lines" amdgpu)
     detected_gpu="AMD"
     recommended="amdgpu"
   elif grep -qiw "Intel" <<< "$gpu_lines"; then
@@ -2287,6 +2289,12 @@ _format_root() {
   esac
 }
 
+# btrfs のサブボリュームを作る。既にあればそのまま使う
+# （手動パーティションで、フォーマットせずに使う場合は先に作ってあることがある）。
+_make_subvol() {
+  [[ -d "$1" ]] || btrfs subvolume create "$1"
+}
+
 _mount_root() {
   local part="$1"
   local fs="${CONFIG[fs_type]:-ext4}"
@@ -2301,10 +2309,10 @@ _mount_root() {
       run_cmd "btrfs 一時マウント" mount -t btrfs "$part" /mnt
 
       # @, @home, @log, @cache サブボリュームを作成
-      run_cmd "btrfs サブボリューム @ 作成"    btrfs subvolume create /mnt/@
-      run_cmd "btrfs サブボリューム @home 作成" btrfs subvolume create /mnt/@home
-      run_cmd "btrfs サブボリューム @log 作成"  btrfs subvolume create /mnt/@log
-      run_cmd "btrfs サブボリューム @cache 作成" btrfs subvolume create /mnt/@cache
+      run_cmd "btrfs サブボリューム @ 作成"    _make_subvol /mnt/@
+      run_cmd "btrfs サブボリューム @home 作成" _make_subvol /mnt/@home
+      run_cmd "btrfs サブボリューム @log 作成"  _make_subvol /mnt/@log
+      run_cmd "btrfs サブボリューム @cache 作成" _make_subvol /mnt/@cache
 
       # 一時マウントを解除して正式にサブボリュームでマウント
       run_cmd "btrfs 一時アンマウント" umount /mnt
@@ -2501,7 +2509,7 @@ do_format_and_mount() {
       [[ -n "${CONFIG[root_part]}" ]] && print_ok "root パーティションを検出: ${CONFIG[root_part]}"
     fi
     if [[ -z "${CONFIG[swap_part]}" ]]; then
-      CONFIG[swap_part]=$(swapon --show=NAME --noheadings 2>/dev/null | head -n1)
+      CONFIG[swap_part]=$(_find_target_swap "$disk")
       [[ -n "${CONFIG[swap_part]}" ]] && print_ok "swap パーティションを検出: ${CONFIG[swap_part]}"
     fi
 
@@ -2871,8 +2879,8 @@ _collect_pacstrap_pkgs() {
     virtual) _ps+=(mesa) ;;
   esac
 
-  # ハイブリッド構成（NVIDIA + 内蔵 GPU）: 内蔵側のドライバも入れる（_detect_igpu 参照）
-  if [[ "${CONFIG[gpu_driver]}" == "nvidia" || "${CONFIG[gpu_driver]}" == "nouveau" ]]; then
+  # ハイブリッド構成（NVIDIA / AMD + 内蔵 GPU）: 内蔵側のドライバも入れる（_detect_igpu 参照）
+  if [[ "${CONFIG[gpu_driver]}" =~ ^(nvidia|nouveau|amdgpu)$ ]]; then
     case "${CONFIG[gpu_igpu]:-}" in
       intel)
         [[ "${CONFIG[gpu_driver]}" == "nvidia" ]] && _ps+=(mesa)
@@ -2969,9 +2977,81 @@ do_pacstrap() {
 
   run_cmd_retry "pacstrap 実行（時間がかかります）" pacstrap /mnt "${pkgs[@]}"
 }
+# ============================================
+# ホスト（インストーラーを動かしている側）の swap の扱い
+# ============================================
+# 【経緯】今使っている Arch から実行すると、ホストの swap も /proc/swaps に並ぶ。
+# genfstab はそこにある swap を全部 fstab に書くため、インストール先にホストの
+# swap（zram を含む）が混ざり、そのディスクが無い PC では起動時に長く待たされる。
+# 手動パーティションの swap の自動検出も、ホストの swap を拾うことがあった。
+# main の最初で控えておき、fstab と検出の両方から除く。
+# 中身は 1 行に「名前 UUID」（UUID が無ければ名前だけ）。
+HOST_SWAPS=""
+_remember_host_swaps() {
+  HOST_SWAPS=$(swapon --show=NAME,UUID --noheadings --raw 2>/dev/null || true)
+}
+
+# インストール先の swap として使うものを 1 つ返す（無ければ空）。
+# 起動前から有効だった swap は、インストール先のディスクにあるものだけを対象にする。
+# 引数1: インストール先のディスク
+_find_target_swap() {
+  local disk="$1" name on_disk
+  # LVM などは swapon では /dev/dm-0、lsblk の NAME では /dev/mapper/… になるため KNAME も見る
+  on_disk=$(lsblk -lnpo NAME,KNAME "$disk" 2>/dev/null | tr -s ' ' '\n' || true)
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    if grep -qxF -- "$name" <<< "$on_disk" \
+       || ! awk '{print $1}' <<< "$HOST_SWAPS" | grep -xF -- "$name" > /dev/null; then
+      echo "$name"
+      return 0
+    fi
+  done < <(swapon --show=NAME --noheadings --raw 2>/dev/null || true)
+  return 0
+}
+
+# 標準入力の fstab から、ホストの swap の行（と直前のコメント行）を除いて出力する。
+# 引数1: インストール先の swap（ホストの一覧にあっても残す。無ければ空）
+_drop_host_swaps() {
+  local keep="$1" name uuid drop=""
+  while read -r name uuid; do
+    [[ -n "$name" && "$name" != "$keep" ]] || continue
+    drop+="${name}"$'\n'
+    if [[ -n "$uuid" ]]; then drop+="UUID=${uuid}"$'\n'; fi
+  done <<< "$HOST_SWAPS"
+  DROP="$drop" awk '
+    BEGIN { n = split(ENVIRON["DROP"], a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") drop[a[i]] = 1 }
+    function flush() { if (held) print comment; held = 0 }
+    /^#/ { flush(); comment = $0; held = 1; next }
+    $3 == "swap" && ($1 in drop) { held = 0; next }
+    { flush(); print }
+    END { flush() }
+  '
+}
+
+# btrfs のルートで、カーネルに渡す rootflags を返す（btrfs 以外は空）。
+# 【重要】@ と決め打ちしないこと。手動パーティションでは利用者が別の名前の
+# サブボリュームや、サブボリュームなしでマウントしていることがあり、
+# 実際と違うものを渡すとルートが見つからず起動できない。
+_btrfs_rootflags() {
+  [[ "${CONFIG[fs_type]:-ext4}" == "btrfs" ]] || return 0
+  local sub=""
+  if [[ "${CONFIG[dry_run]}" != "yes" ]]; then
+    sub=$(findmnt -no FSROOT /mnt 2>/dev/null | head -n1 || true)
+  fi
+  sub="${sub:-/@}"
+  [[ "$sub" == "/" ]] || sub="${sub#/}"
+  echo " rootflags=subvol=${sub}"
+}
+
 do_fstab() {
   print_step "fstab 生成"
   run_cmd "fstab 生成" bash -c "genfstab -U /mnt > /mnt/etc/fstab"
+  # ホストの swap を除く（理由は HOST_SWAPS の説明を参照）
+  if [[ "${CONFIG[dry_run]}" != "yes" && -n "$HOST_SWAPS" ]]; then
+    local fstab_body
+    fstab_body=$(_drop_host_swaps "${CONFIG[swap_part]}" < /mnt/etc/fstab)
+    printf '%s\n' "$fstab_body" > /mnt/etc/fstab
+  fi
   # ESP(vfat) を root 専用にする。genfstab はマウント時の fmask/dmask=0022 を
   # そのまま書くため、systemd-boot の random-seed が全ユーザーから読めてしまい、
   # 起動のたびに bootctl が「world accessible」の警告を出す。
@@ -3651,8 +3731,8 @@ do_bootloader() {
   # これが無いと initramfs がトップレベルボリューム（@ や @home が並ぶ階層）を
   # ルートとしてマウントし、init が見つからず起動に失敗する。
   # （GRUB は grub-mkconfig が自動で付与するため systemd-boot のみ明示する）
-  local sb_rootflags=""
-  [[ "${CONFIG[fs_type]:-ext4}" == "btrfs" ]] && sb_rootflags=" rootflags=subvol=@"
+  local sb_rootflags
+  sb_rootflags=$(_btrfs_rootflags)
 
   if [[ "${CONFIG[bootloader]}" == "systemd-boot" ]]; then
     # bootctl インストール
@@ -5439,6 +5519,9 @@ main() {
     echo -e "${GREEN}✔ 必要パッケージをインストールしました。${RESET}"
   fi
 
+  # ホストの swap を控える（まだ何も swapon していない、この時点で行うこと）
+  _remember_host_swaps
+
   # ブートモードを早期検出（step_partition_scheme で参照するため）
   CONFIG[boot_mode]=$(detect_boot_mode)
 
@@ -5448,7 +5531,11 @@ main() {
   # 仮想環境検出
   local virt=""
   if command -v systemd-detect-virt &>/dev/null; then
-    virt=$(systemd-detect-virt 2>/dev/null || echo "none")
+    # 【重要】「$(systemd-detect-virt || echo none)」と書かないこと。
+    # 実機では systemd-detect-virt 自身が "none" を出力したうえで非0を返すため、
+    # "none" が2行重なった値になり、実機なのに「仮想環境を検出」と表示されていた。
+    virt=$(systemd-detect-virt 2>/dev/null) || virt="none"
+    [[ -n "$virt" ]] || virt="none"
   else
     virt="none"
   fi
